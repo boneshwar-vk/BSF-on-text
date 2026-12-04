@@ -1,0 +1,17 @@
+artifacts/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+# trained BSF weights and generic-text activations are gigabytes; never commit
+*.safetensors
+*.pt
+*.npy
+*.npz
+results/*.npy
+generic_acts/
+*.pkl
+.env
+build/
+dist/
+.venv/

@@ -1,0 +1,175 @@
+# Run plan for the "BSFs on text" experiments. Read by src/bsf_text/plan.py and
+# scripts/run_plan.py. This file lives in a sub-directory on purpose: configs/*.yaml are
+# full pipeline configs (tests/test_configs.py), this one is not.
+#
+# Every training preset becomes
+#   python scripts/09_train_bsf.py --run-name <name> --manifest results/manifests/<name>.json
+#          --eval-every 500 <flags>
+# atoms = n_groups * group_size; active_coords = l0 * group_size (both checked by the tests).
+# GPU-hours are a planning model, not a measurement (cost block below):
+#   gpu_h = gpu_h_per_layer * (atoms / ref_atoms) * (tokens / ref_tokens) * n_layers
+#           * auxk_factor (if auxk) * grassmannian_factor (if grassmannian)
+# auxk_alpha: every AuxK arm gets the SAME aux weight, 1/32 = 0.03125, passed explicitly
+# (the code default is 1 / (l0 * S), which is 1/32 here except for e_grass_s3: 1/33).
+
+cost:
+  gpu_h_per_layer: 21.0          # one layer, 131,072 atoms, 200M tokens (the earlier full run)
+  ref_atoms: 131072
+  ref_tokens: 200000000
+  auxk_factor: 1.3               # assumption, not measured. Replace after group a (elapsed_s in the logs)
+  grassmannian_factor: 1.25      # measured on the pilot
+
+presets:
+  # ---- a: does AuxK fix dead blocks, and which recipe (pilot size, 3 layers)
+  a_noauxk:
+    {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 42, auxk: false, atoms: 32768, active_coords: 32, extra: ["--dead-track", "exact"]}
+  a_auxk:
+    {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  a_auxk_paper:
+    {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, recipe: paper, atoms: 32768, active_coords: 32}
+  a_auxk_paper_b4096:
+    {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, recipe: paper, atoms: 32768, active_coords: 32, optional: true,
+     extra: ["--batch-size", "4096"]}
+  a_runnerup_paper:
+    {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, recipe: paper, atoms: 32768, active_coords: 32, optional: true,
+     extra: ["--auxk-select", "runner_up"]}
+
+  # ---- b: matched comparison, 131,072 atoms and 32 active coordinates each
+  b_topk_s1:
+    {group: b, layers: "23,30,35", tokens: 1.0e+8, variant: vanilla, n_groups: 131072, group_size: 1, l0: 32,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32, extra: ["--layers-per-pass", "1"]}
+  b_bsf_s4:
+    {group: b, layers: "23,30,35", tokens: 1.0e+8, variant: vanilla, n_groups: 32768, group_size: 4, l0: 8,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32, extra: ["--layers-per-pass", "1"]}
+  b_relu_s1:
+    {group: b, layers: "30", tokens: 1.0e+8, variant: relu_topk, n_groups: 131072, group_size: 1, l0: 32,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32, extra: ["--layers-per-pass", "1"]}
+
+  # ---- c: block-size sweep at layer 30 (S=1 and S=4 reuse layer 30 of group b)
+  c_s2:
+    {group: c, layers: "30", tokens: 1.0e+8, variant: vanilla, n_groups: 65536, group_size: 2, l0: 16,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32, extra: ["--layers-per-pass", "1"]}
+  c_s8:
+    {group: c, layers: "30", tokens: 1.0e+8, variant: vanilla, n_groups: 16384, group_size: 8, l0: 4,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32, extra: ["--layers-per-pass", "1"]}
+
+  # ---- d: seeds (the seed changes the initialisation and the shuffle order only)
+  d_topk_seed0:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 32768, group_size: 1, l0: 32,
+     seed: 0, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  d_topk_seed1:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 32768, group_size: 1, l0: 32,
+     seed: 1, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  d_topk_seed2:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 32768, group_size: 1, l0: 32,
+     seed: 2, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  d_bsf_seed0:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 0, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  d_bsf_seed1:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 1, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+  d_bsf_seed2:
+    {group: d, layers: "30", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
+     seed: 2, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32}
+
+  # ---- e: Grassmannian (exploratory)
+  e_grass_s3:
+    {group: e, layers: "30", tokens: 1.0e+8, variant: grassmannian, n_groups: 43690, group_size: 3, l0: 11,
+     seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131070, active_coords: 33, extra: ["--layers-per-pass", "1"]}
+
+  # ---- g: optional. Pilot-size pair at the layer the Raw weekday scan points to.
+  g_early_topk:
+    {group: g, layers: "${EARLY_LAYER}", n_layers: 1, tokens: 5.0e+7, variant: vanilla, n_groups: 32768,
+     group_size: 1, l0: 32, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32, optional: true}
+  g_early_bsf:
+    {group: g, layers: "${EARLY_LAYER}", n_layers: 1, tokens: 5.0e+7, variant: vanilla, n_groups: 8192,
+     group_size: 4, l0: 8, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32, optional: true}
+
+# ---- f: evaluations. Placeholders are environment variables:
+#   GS       Gemma Scope variants JSON ({"<layer>": <average_l0>}) of the earlier run
+#   OLD      manifest of the earlier 200M-token BSF run (bsf_variants.json)
+#   KLE_OUT  directory with records.json, resid_<variant>.npy, labels_rejudged.json
+#   KLE_RUN  directory with uncertainty_measures.pkl
+#   ID, OOD  labelled jsonl files of the in-distribution and transfer corpora
+#   EARLY_LAYER  layer of the optional group g (f_units_early)
+# gpu_h are rough estimates. Script 10 costs about 37 GPU-minutes per sparse featurizer of
+# 131,072 atoms and layer on 10M tokens (dense encode and decode), plus the Gemma forwards.
+# Scripts 10 to 12 hold Gemma and every listed dictionary on one card: plan for 80 GB.
+# f_toy_calibration needs no GPU. f_downstream* use --boot 20000 so that the Holm-adjusted
+# p-values can go below 0.05 (floor rows * 2 / (boot + 1): 0.028 for the 280 rows of
+# f_downstream, 0.007 for the 70 rows of f_downstream_L30).
+# Every trained run is read by an evaluation: group d by f_seed_health (seed spread of
+# nMSE, dead fraction and delta CE at layer 30), b_relu_s1 by f_sweep_health,
+# f_block_rank_relu, f_downstream_L30 and f_probe_L30, group g by f_units_early.
+evals:
+  - name: f_toy_calibration
+    group: f
+    gpu_h: 0.0
+    cmd: "python scripts/16_toy_calibration.py"
+  - name: f_curves
+    group: f
+    gpu_h: 0.0
+    cmd: "python scripts/15_plot_training.py --run a_noauxk=artifacts/bsf/a_noauxk --run a_auxk=artifacts/bsf/a_auxk --run a_auxk_paper=artifacts/bsf/a_auxk_paper --layers 23,30,35"
+  - name: f_health_splice
+    group: f
+    gpu_h: 8.0
+    cmd: "python scripts/10_eval_featurizers.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --layers 23,30,35 --health-tokens 1e7 --splice-tokens 2e5"
+  - name: f_sweep_health
+    group: f
+    gpu_h: 3.5
+    cmd: "python scripts/10_eval_featurizers.py --featurizer s1:bsf:results/manifests/b_topk_s1.json --featurizer s2:bsf:results/manifests/c_s2.json --featurizer s4:bsf:results/manifests/b_bsf_s4.json --featurizer s8:bsf:results/manifests/c_s8.json --featurizer grass3:bsf:results/manifests/e_grass_s3.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --layers 30 --out results/eval_sweep"
+  - name: f_seed_health
+    group: f
+    gpu_h: 1.5
+    cmd: "python scripts/10_eval_featurizers.py --featurizer topk0:bsf:results/manifests/d_topk_seed0.json --featurizer topk1:bsf:results/manifests/d_topk_seed1.json --featurizer topk2:bsf:results/manifests/d_topk_seed2.json --featurizer bsf0:bsf:results/manifests/d_bsf_seed0.json --featurizer bsf1:bsf:results/manifests/d_bsf_seed1.json --featurizer bsf2:bsf:results/manifests/d_bsf_seed2.json --layers 30 --out results/eval_seeds"
+  - name: f_block_rank
+    group: f
+    gpu_h: 1.5
+    cmd: "python scripts/11_block_rank.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --layers 23,30,35 --tokens 1e6 --control-from topk"
+  - name: f_block_rank_sweep
+    group: f
+    gpu_h: 0.8
+    cmd: "python scripts/11_block_rank.py --featurizer s1:bsf:results/manifests/b_topk_s1.json --featurizer s2:bsf:results/manifests/c_s2.json --featurizer s4:bsf:results/manifests/b_bsf_s4.json --featurizer s8:bsf:results/manifests/c_s8.json --featurizer grass3:bsf:results/manifests/e_grass_s3.json --layers 30 --tokens 1e6 --control-from s1 --out results/block_rank_sweep"
+  - name: f_block_rank_relu
+    group: f
+    gpu_h: 0.3
+    cmd: "python scripts/11_block_rank.py --featurizer relu:bsf:results/manifests/b_relu_s1.json --featurizer s4:bsf:results/manifests/b_bsf_s4.json --layers 30 --tokens 1e6 --control-from relu --out results/block_rank_relu"
+  - name: f_raw_scan
+    group: f
+    gpu_h: 0.1
+    cmd: "python scripts/12_units.py --part weekday --source templates --featurizer raw:raw --layers all --out results/units_raw_scan"
+  - name: f_units
+    group: f
+    gpu_h: 1.0
+    cmd: "python scripts/12_units.py --part both --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --layers 23,30,35 --tokens 2e6"
+  - name: f_units_early
+    group: f
+    gpu_h: 0.4
+    optional: true
+    cmd: "python scripts/12_units.py --part both --featurizer raw:raw --featurizer topk:bsf:results/manifests/g_early_topk.json --featurizer bsf4:bsf:results/manifests/g_early_bsf.json --layers ${EARLY_LAYER} --tokens 2e6 --out results/units_early"
+  - name: f_downstream
+    group: f
+    gpu_h: 1.0
+    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant last --layers 23,30,35 --also-per-layer --boot 20000"
+  - name: f_downstream_L30
+    group: f
+    gpu_h: 0.4
+    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant last --layers 30 --boot 20000 --out results/downstream_L30"
+  - name: f_repro
+    group: f
+    gpu_h: 0.5
+    cmd: "python scripts/13_downstream_kle.py --featurizer gscope:gemmascope:variants=${GS} --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --layers 23-35 --tag repro"
+  - name: f_probe
+    group: f
+    gpu_h: 0.5
+    cmd: "python scripts/14_transfer_probe.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --id-data ${ID} --ood-data ${OOD} --layers 23,30,35 --n-inputs 100,400 --seeds 0,1,2,3,4"
+  - name: f_probe_L30
+    group: f
+    gpu_h: 0.3
+    cmd: "python scripts/14_transfer_probe.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --id-data ${ID} --ood-data ${OOD} --layers 30 --n-inputs 100,400 --seeds 0,1,2,3,4 --out results/probe_L30"

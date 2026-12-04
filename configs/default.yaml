@@ -1,0 +1,139 @@
+seed: 42
+
+model:
+  name: google/gemma-2-9b          # BASE model. Our BSFs are trained on its resid_post (09_train_bsf.py).
+  dtype: bfloat16                  # activations/generation. The BSF always runs fp32 (see bsf.dtype)
+  attn_implementation: eager       # MANDATORY for Gemma-2: sdpa/flash silently drop attn softcapping
+  max_new_tokens: 24
+  temperature: 0.0                 # greedy
+  n_shot: 4                        # few-shot prefix; base models do not answer zero-shot cleanly
+
+runtime:
+  gpus: [0]                        # pinned via CUDA_VISIBLE_DEVICES; index is POST-remap (always 0..n-1)
+  min_free_gb: 22
+  batch_size: 4
+  resume: true
+
+bsf:                               # Goodfire Block-Sparse Featurizer, replaces the Gemma Scope `sae:` block
+  variant: vanilla                 # vanilla (default) | group_lasso | grassmannian
+  n_groups: 32768                  # G blocks per layer. G*S = 131,072 = Gemma Scope width_131k
+  group_size: 4                    # S coordinates per block
+  l0: 8                            # active blocks/token (= 32 active coords ~ Gemma Scope L0 30).
+                                   # group_lasso: target_l0 (dual ascent; per-token L0 varies)
+  group_lasso: {coef: 1.0e-2, gain: 10.0, bandwidth: 0.25, kernel: gaussian, dual_lr: 3.0e-2}
+  hook: resid_post                 # forward hook on model.model.layers[l], exactly as model.py
+  dtype: float32                   # inference precision, as for the SAE
+  run_name: bsf_v1                 # -> artifacts/bsf/<run_name>/layer_XX/
+  manifest: results/bsf_variants.json
+  verify_sha256: true              # hash each weights file against the manifest on load
+  device: cuda:0                   # inference device for 00/03/04/05
+  train:                           # consumed by scripts/09_train_bsf.py
+    dataset: HuggingFaceFW/fineweb # GENERIC text, streamed. HaluEval/TriviaQA are refused (asserted).
+    dataset_config: sample-10BT
+    split: train
+    text_field: text
+    ctx: 1024                      # packed [BOS] + 1023 tokens; BOS and pad positions dropped
+    tokens_per_layer: 200000000    # single pass, ~48.8k steps at batch 4096
+    batch_size: 4096
+    lr: 4.0e-4                     # Adam; upstream default. Notebook 3e-3 was for d=768 toy data
+    warmup: 0.05                   # OneCycle pct_start: linear warm-up, then cosine (= upstream train.py)
+    snr: 0.0                       # 0 = plain reconstruction (no denoising), the SAE-like objective
+    layers: all                    # all | paper | original_zone | stride4+paper | smoke | "23-35,40"
+    layers_per_pass: 2             # BSFs trained concurrently off one Gemma forward (~25 GB GPU each)
+    seqs_per_forward: 8            # rows of ctx tokens per Gemma forward
+    buffer_tokens: 2000000         # per-layer shuffle buffer in host RAM (bf16: ~14 GB/layer)
+    buffer_dtype: bfloat16
+    norm_tokens: 1000000           # mu_l, s_l estimated on the first N train tokens, then frozen
+    eval_tokens: 65536             # held-out slice (start of the stream), never trained on
+    eval_every: 5000               # quick held-out eval (16k tokens) logged to train_log.jsonl
+    dead_window_tokens: 10000000   # a block is dead if it has not fired in this many tokens
+    schedule: onecycle             # onecycle (old) | cosine (linear warm-up, then cosine to lr_end)
+    lr_end: 1.0e-5                 # cosine only
+    warmup_steps: 2000             # cosine only; clipped to total_steps // 2
+    dead_track: sampled            # sampled (old, every 10 steps) | exact (every step; forced by auxk)
+    auxk: {enabled: false, k: null, alpha: null, select: dead}   # null k -> max(l0, 512 // S) blocks; null alpha -> 1/(l0*S)
+    log_every: 100
+    ckpt_every: 2000
+    keep_ckpt: false               # delete layer_XX/ckpt.pt once the layer is finalised
+    device: cuda:0                 # BSF training device (Gemma always sits on cuda:0)
+    min_free_gb: 70                # Gemma (~18.5 GB) + layers_per_pass x ~25 GB
+    pilot: {n_groups: 8192, tokens_per_layer: 50000000}   # --pilot
+
+reuse:                             # read the ORIGINAL hallusae run's inputs, never write to it
+  hallusae_root: ../hallusae       # optional: directory of an earlier run to read from, relative to the repo root; env HALLUSAE_ROOT overrides
+  acts: true                       # fall back to <hallusae_root>/artifacts/acts/<stem>
+  data: true                       # fall back to <hallusae_root>/artifacts/<file>.jsonl
+
+gpe:
+  space: block_norm                # block_norm: ||z_g|| (G-d) | coords: flattened z (G*S-d)
+
+stage1:
+  zone_mode: localize              # localize (needs contiguous trained layers) | original | paper | fixed
+  fixed_zone: [23, 35]             # used only by zone_mode: fixed
+
+activations:
+  n_layers: 42
+  d_model: 3584
+  max_answer_tokens: 16            # cap stored answer positions
+  store_dtype: float16             # ~4.8 MB/sample for 42 layers x 16 tok
+
+localization:
+  k_consecutive: 3
+  theta_growth_pct: 0.0
+  endpoint_tolerance_pct: 10.0     # UNUSED: App. B.1 names a 'peak tolerance' tau but never defines it
+  eps_rel: 1.0e-3                  # relative floor on |dE_{l-1}|; see stage1_gpe.growth_rates
+
+cdla:
+  top_k_blocks: 100                # pooled (layer, block) candidates -> 100 blocks reach the probe
+  variant: raw                     # raw | ln_folded  (both are computed; this picks the reported one)
+  token_rule: divergence           # divergence | first | last
+  position: emit                   # emit: read z at the state that produced t_wrong (Eq. 8) | probe: Stage III position
+  null_control: random_pair        # informational null: same accumulation with dv of a random token pair
+
+probe:
+  features: block_norm             # block_norm (k-d) | coords (k*S-d) | proj (k-d, z_g . u_g). All three reported.
+  penalty: l1
+  solver: liblinear
+  C: 0.1
+  C_search: {low: 1.0e-4, high: 1.0e+4, n: 20, log: true}
+  max_iter: 1000
+  tol: 1.0e-4
+  class_weight: balanced
+  cv_folds: 5
+
+data:
+  token_position: last             # last | mean
+  split: {train: 0.70, val: 0.15, test: 0.15}
+  halueval:
+    n_total: 1800
+    oversample_pool: 10000          # MUST oversample: you cannot control Gemma's hallucination rate
+  triviaqa:
+    n_total: 4000
+    oversample_pool: 12000
+  labeler: rule                    # rule | gpt4o
+
+gates:                             # BSF-specific; replace hallusae's L0 in [20,45] and Gini < 0.7
+  smoke:
+    nmse_max: 0.2                  # gate on FVU (hallusae measured norm-MSE 0.12-0.14 for Gemma Scope)
+    l0_blocks: null                # [lo, hi]; null -> exactly l0 for TopK variants, [l0/2, 2*l0] for group_lasso
+    dead_frac_max: 0.2
+  cdla:
+    min_gini_gap: 0.05             # INFORMATIONAL: warn if Gini(observed) - Gini(null) is below this
+
+eval:                              # scripts 10-12: held-out text for featurizer health and splicing
+  layers: [23, 30, 35]
+  health_tokens: 10000000          # same 10M-token window as the trainer's dead definition
+  splice_tokens: 200000
+  # skip_rows auto: start after the rows each BSF recorded as read (rows_consumed). For a
+  # run with no record (old runs): its token budget plus resume_margin_buffers shuffle buffers
+  # (an estimate that covers about 64 resumes; skipping is tokenise-only).
+  text: {skip_rows: auto, ctx: null, seqs_per_forward: 8, resume_margin_buffers: 64}   # ctx null -> bsf.train.ctx
+
+external:                          # artifacts of the ORIGINAL runs; null = give it on the CLI
+  kle_out: null                    # dir: records.json, resid_<variant>.npy, labels_rejudged.json
+  kle_run: null                    # dir: uncertainty_measures.pkl (or files/ below it)
+  gemma_scope: {repo: google/gemma-scope-9b-pt-res, width: width_131k, l0_target: 30, variants: null, local_dir: null}
+
+downstream: {variant: last, kle_measure: "weighted_heat_t=0.3_kernel_entropy", acc_threshold: 0.5, boot: 2000, cv_repeats: 20}
+
+transfer_probe: {n_inputs: [100, 400], seeds: [0, 1, 2, 3, 4], select: effect, boot: 1000}

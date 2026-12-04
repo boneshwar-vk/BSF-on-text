@@ -1,0 +1,18 @@
+# Install torch FIRST, separately, matching your CUDA.
+# CPU-only (tests): pip install torch --index-url https://download.pytorch.org/whl/cpu
+transformers>=4.44,<5
+accelerate>=0.33
+huggingface_hub>=0.24
+datasets>=2.20
+safetensors
+einops>=0.7                       # vendored bsf (src/bsf_text/_vendor/bsf)
+numpy>=1.26,<2.1
+scipy>=1.11
+pandas>=2.0
+scikit-learn>=1.4
+pyyaml
+tqdm
+matplotlib
+pytest
+# Optional, only for the gpt4o labeler (data.labeler: gpt4o, bsf_text/data/labeling.py):
+# openai>=1.0
