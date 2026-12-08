@@ -180,8 +180,33 @@ Optional runs, in addition: a 10.2, f 0.4, g 3.4; all 14.1.
 - Evaluation figures (group f) are rough estimates. Script 10 encodes and decodes
   densely: about 37 GPU-minutes per sparse featurizer of 131,072 atoms and layer on 10M
   tokens, plus the Gemma forwards.
-- Scripts 10 to 12 hold Gemma and every listed dictionary on one card. Plan for an 80 GB
-  card: about 45 to 50 GB for `f_health_splice`.
+- Scripts 10 to 12 hold Gemma and every listed dictionary on one card: about 45 to 50 GB
+  for `f_health_splice` as written, so an 80 GB card. On a smaller card, list fewer
+  featurizers per call. The featurizers do not need to be loaded together: a call with
+  one featurizer gives the same numbers as a call with all of them, provided every call
+  gets the same explicit `--skip-rows`, `--health-tokens` and `--splice-tokens` (or
+  `--tokens`) and its own `--out`. With `--skip-rows auto` the held-out rows depend on
+  which runs are listed, so separate calls would read different text. Two rules when
+  splitting: script 11 needs the `--control-from` featurizer in the same call as the
+  block featurizers, and script 12 needs a block featurizer in the same call as a
+  scalar one to report its `matched` sets. Scripts 13 and 14 load one dictionary at a
+  time and do not load Gemma. The shared skip, without loading Gemma:
+
+  ```bash
+  python - <<'EOF' | tail -n 1
+  import glob, os
+  from bsf_text.bsf import load_manifest
+  from bsf_text.config import load_config
+  from bsf_text.evaltext import resolve_skip_rows
+  cfg = load_config(None)
+  paths = sorted(glob.glob("results/manifests/*.json")) + [p for p in [os.environ.get("OLD")] if p]
+  ctx = int(cfg.eval.text.ctx or cfg.bsf.train.ctx)
+  print(resolve_skip_rows("auto", [load_manifest(p) for p in paths], cfg, ctx)["skip_rows"])
+  EOF
+  ```
+- A run can be trained one layer first and extended later: call script 09 with the
+  preset's flags and `--layers 30`, then run the preset itself. With `--seed` the
+  weights are the same as training all layers in one call.
 - `--recipe paper` on `run_plan.py` reaches groups b to e and the optional group g.
 
 ### Training options (script 09)
@@ -509,9 +534,20 @@ memory. These are the first GPU steps, in this order:
 2. `python scripts/00_smoke_test.py --part model`
    Gemma loads, generates and its activations are captured.
 3. `python scripts/09_train_bsf.py --run-name mem_s1 --manifest results/manifests/mem_s1.json --layers 30 --tokens 1e8 --variant vanilla --n-groups 131072 --group-size 1 --l0 32 --seed 42 --auxk --auxk-alpha 0.03125 --layers-per-pass 1 --dead-window-tokens 200000 --max-steps 300`
-   With a dead window of 200,000 tokens AuxK is on from about step 49. Check `n_aux` > 0
-   in the train log and the peak GPU memory. Run the same line again to test the resume.
-   Repeat with `--recipe paper` and new names if that recipe may be used.
+   This line checks loading, speed and the resume, but NOT the AuxK memory: at the start
+   of training almost every unit fires within 200,000 tokens, so nothing is dead and
+   `n_aux` stays 0. For the AuxK memory, run it once more under a new name with
+   `--dead-window-tokens -1 --max-steps 60`: every block then counts as dead on every
+   step (`n_dead` equals the number of blocks in the train log), which is the upper bound
+   of what AuxK can allocate. `--dead-window-tokens 0` marks the blocks that did not fire
+   on the previous step, a lighter case. Check `n_aux` > 0 and the peak GPU memory. In a
+   real run the cost follows `n_dead` at the moment AuxK starts (10M tokens in).
+   Run the first line again to test the resume. Repeat with `--recipe paper` and new
+   names if that recipe may be used.
+   The trainer refuses to start unless GPU 0 has `bsf.train.min_free_gb` free. The default
+   of 70 is sized for two full-size layers per pass. On a smaller card lower it in
+   `configs/default.yaml` (`run_plan.py` does not forward `--config`); one 48 GB card ran
+   131,072 atoms at one layer per pass with 44.
 4. The same with `--variant grassmannian --n-groups 43690 --group-size 3 --l0 11 --max-steps 100`
    (and new names) for the seconds per step. Then delete the `mem_*` artifacts and manifests.
 
