@@ -306,6 +306,24 @@ _RUN_KEYS = ("run_name", "variant", "n_groups", "group_size", "l0", "train_data"
              "seed", "train_opts")
 
 
+def with_opt_defaults(opts):
+    """train_opts as written by any version of the trainer, for COMPARISON: the keys that
+    were added later are filled in with the value that reproduces the earlier behaviour
+    (auxk.batch_frac: 1.0, all_dead_from_step: None).
+
+    The trainer does not WRITE these keys while they have that value (bsf_train.train_opts),
+    so a run made with the defaults has the same train_opts as one made by an earlier
+    release and is accepted by it. A file that does carry the key at its default (written
+    by the one release that always wrote it) compares equal as well."""
+    if not isinstance(opts, dict):
+        return opts
+    out = dict(opts)
+    out.setdefault("all_dead_from_step", None)
+    if isinstance(out.get("auxk"), dict) and "batch_frac" not in out["auxk"]:
+        out["auxk"] = dict(out["auxk"], batch_frac=1.0)
+    return out
+
+
 def check_manifest_compatible(path, meta: dict) -> None:
     """Raise if an existing manifest at `path` belongs to a different run.
 
@@ -317,7 +335,7 @@ def check_manifest_compatible(path, meta: dict) -> None:
         return
     m = load_manifest(path)
     for k in _RUN_KEYS:
-        if k in m and k in meta and m[k] != meta[k]:
+        if k in m and k in meta and with_opt_defaults(m[k]) != with_opt_defaults(meta[k]):
             raise RuntimeError(f"manifest {path} has {k}={m[k]!r}, this run has {meta[k]!r}. "
                                "Use a different manifest (--manifest / bsf.manifest), or move "
                                "the old one away.")

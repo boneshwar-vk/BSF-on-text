@@ -24,8 +24,28 @@ plan passes --auxk-alpha 0.03125 to every arm; --auxk-alpha selects any other va
 Two candidate rules:
   dead       blocks that have not fired for `dead_window_tokens` (Gao et al. 2024)
   runner_up  the blocks ranked l0+1 .. l0+k, dead or not (the BSF paper's description)
+
+batch_frac F (default 1.0) lowers the memory of the aux term on a small card. The aux
+term is then computed on the first ceil(F * N) rows of the batch only: the same formula
+on that sub-batch (its residual, its top-k among the candidate blocks, its normaliser).
+The rows of a batch are already shuffled, so this is an unbiased estimate of the same
+loss with more noise. The main reconstruction loss and the fired mask always use the
+whole batch. With F = 1.0 nothing is sliced: the code path is the one without the option.
+
+Memory with F < 1 does NOT fall to zero with F. Two tensors do not depend on F: the
+gradient of the sub-batch codes is written back into a tensor of the whole batch (one
+code tensor, [N, G, S]), and the gradient of the decoder from the aux term is a second
+decoder-sized tensor. With F < 1 the aux reconstruction therefore makes no copy of the
+dead blocks' codes and atoms at all (the F = 1 path gathers both, and the backward of a
+gather allocates a tensor of the full size again): the sub-batch codes are multiplied by
+a mask over all blocks, zero outside the chosen dead blocks. That is the same e_hat as
+the F = 1 formula on the sub-batch. The price is time: one decoder product on F of the
+batch on every step that has a dead block, however few are dead. bsf_text/memory.py
+models the memory that remains; tests/test_memory_model.py counts it.
 """
 from __future__ import annotations
+
+import math
 
 import torch
 from einops import rearrange
@@ -61,8 +81,18 @@ def auxk_options(bcfg, tcfg) -> dict:
     k, alpha = _get(ax, "k"), _get(ax, "alpha")
     if k is None:
         k = max(l0, 512 // S) if select == "dead" else l0
+    frac = _get(ax, "batch_frac")
+    frac = 1.0 if frac is None else float(frac)
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(f"auxk.batch_frac must be in (0, 1], got {frac!r}")
     return {"enabled": bool(_get(ax, "enabled", False)), "k": int(k),
-            "alpha": float(1.0 / (l0 * S) if alpha is None else alpha), "select": select}
+            "alpha": float(1.0 / (l0 * S) if alpha is None else alpha), "select": select,
+            "batch_frac": frac}
+
+
+def aux_rows(n: int, batch_frac: float) -> int:
+    """Rows of a batch of n that the aux term uses: ceil(batch_frac * n), at least 1."""
+    return n if batch_frac >= 1.0 else max(1, min(n, math.ceil(batch_frac * n)))
 
 
 def candidates(model, x):
@@ -80,13 +110,16 @@ def candidates(model, x):
     raise TypeError(f"AuxK / exact dead tracking needs a TopK variant, got {type(model).__name__}")
 
 
-def topk_loss(model, x, target=None, dead=None, k_aux: int = 0, select: str = "dead"):
+def topk_loss(model, x, target=None, dead=None, k_aux: int = 0, select: str = "dead",
+              batch_frac: float = 1.0):
     """One forward for the main loss, the aux loss and the fired mask.
 
     Returns (recon, aux, fired [G] bool, n_aux). `fired` comes from the codes, not
     from the TopK mask: a selected relu_topk unit can be exactly 0. `aux` is a
     constant zero (no graph) when no block qualifies or when it is not finite.
     With k_aux=0, `recon` and its gradients equal `model.loss(x, target)`.
+    batch_frac < 1: the aux term uses the first ceil(batch_frac * N) rows only (see the
+    module docstring); recon and fired use all N.
     """
     target = x if target is None else target
     a, atoms, bias = candidates(model, x)
@@ -103,18 +136,28 @@ def topk_loss(model, x, target=None, dead=None, k_aux: int = 0, select: str = "d
         return recon, aux, fired, n_aux
     G, S = model.n_groups, model.group_size
     e = (target - x_hat).detach()
+    nb = aux_rows(len(a), batch_frac)
+    if nb < len(a):                    # the aux term on a sub-batch: views, nothing is copied
+        a, n, m, e = a[:nb], n[:nb], m[:nb], e[:nb]
     if select == "dead":
         if dead is None:
             return recon, aux, fired, n_aux
-        # Only the dead blocks can be chosen, so only their columns are touched: the cost
-        # is proportional to the number of dead blocks, not to the dictionary size.
+        # Only the dead blocks can be chosen. With F = 1 only their columns are touched, so
+        # the time grows with the number of dead blocks, not with the dictionary size. The
+        # memory does not follow that line: see bsf_text/memory.py and the README.
         di = dead.nonzero().flatten()
         k = min(int(k_aux), len(di))
         if k <= 0:
             return recon, aux, fired, n_aux
-        a_c = a[:, di]
         m_aux = group_topk(n.detach()[:, di], k)
-        atoms_c = atoms.reshape(G, S, -1)[di].reshape(len(di) * S, -1)
+        if nb == len(x_hat):               # F = 1: the code path without the option
+            a_c = a[:, di]
+            atoms_c = atoms.reshape(G, S, -1)[di].reshape(len(di) * S, -1)
+        else:                              # F < 1: a mask over all blocks, no gather
+            full = m_aux.new_zeros(nb, G)
+            full[:, di] = m_aux
+            a_c, m_aux, atoms_c = a, full, atoms
+            del full
     elif select == "runner_up":
         k = min(int(k_aux), G - model.l0)
         if k <= 0:

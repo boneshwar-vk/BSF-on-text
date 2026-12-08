@@ -10,7 +10,7 @@ model:
 
 runtime:
   gpus: [0]                        # pinned via CUDA_VISIBLE_DEVICES; index is POST-remap (always 0..n-1)
-  min_free_gb: 22
+  min_free_gb: 22                  # GiB free on GPU 0 before Gemma is loaded (scripts other than 09)
   batch_size: 4
   resume: true
 
@@ -39,7 +39,7 @@ bsf:                               # Goodfire Block-Sparse Featurizer, replaces 
     warmup: 0.05                   # OneCycle pct_start: linear warm-up, then cosine (= upstream train.py)
     snr: 0.0                       # 0 = plain reconstruction (no denoising), the SAE-like objective
     layers: all                    # all | paper | original_zone | stride4+paper | smoke | "23-35,40"
-    layers_per_pass: 2             # BSFs trained concurrently off one Gemma forward (~25 GB GPU each)
+    layers_per_pass: 2             # BSFs trained concurrently off one Gemma forward (GPU: 14 GiB of parameters each at 131,072 atoms)
     seqs_per_forward: 8            # rows of ctx tokens per Gemma forward
     buffer_tokens: 2000000         # per-layer shuffle buffer in host RAM (bf16: ~14 GB/layer)
     buffer_dtype: bfloat16
@@ -51,12 +51,17 @@ bsf:                               # Goodfire Block-Sparse Featurizer, replaces 
     lr_end: 1.0e-5                 # cosine only
     warmup_steps: 2000             # cosine only; clipped to total_steps // 2
     dead_track: sampled            # sampled (old, every 10 steps) | exact (every step; forced by auxk)
-    auxk: {enabled: false, k: null, alpha: null, select: dead}   # null k -> max(l0, 512 // S) blocks; null alpha -> 1/(l0*S)
+    auxk: {enabled: false, k: null, alpha: null, select: dead, batch_frac: 1.0}   # null k -> max(l0, 512 // S) blocks; null alpha -> 1/(l0*S)
+                                   # batch_frac < 1: aux term on the first ceil(F * batch) rows (less AuxK memory, down to a floor)
     log_every: 100
     ckpt_every: 2000
     keep_ckpt: false               # delete layer_XX/ckpt.pt once the layer is finalised
-    device: cuda:0                 # BSF training device (Gemma always sits on cuda:0)
-    min_free_gb: 70                # Gemma (~18.5 GB) + layers_per_pass x ~25 GB
+    device: cuda:0                 # BSF training device (--train-device). Gemma always sits on cuda:0
+    trim_gemma: false              # --trim-gemma: park Gemma's layers above the trained one on the CPU while a group trains
+    min_free_gb: auto              # auto: estimate from the run's shape (bsf_text/memory.py); refuse only if
+                                   # Gemma + parameters cannot fit, warn otherwise. A number (GiB, as nvidia-smi
+                                   # shows MiB / 1024): refuse below it
+    gemma_gib: null                # Gemma's weights for the estimate; null = 17.2 GiB (Gemma-2-9B in bf16)
     pilot: {n_groups: 8192, tokens_per_layer: 50000000}   # --pilot
 
 reuse:                             # read the ORIGINAL hallusae run's inputs, never write to it
@@ -124,6 +129,8 @@ eval:                              # scripts 10-12: held-out text for featurizer
   layers: [23, 30, 35]
   health_tokens: 10000000          # same 10M-token window as the trainer's dead definition
   splice_tokens: 200000
+  max_loaded: null                 # scripts 10 and 12: at most this many dictionaries on the GPU at a
+                                   # time (null = all at once). Same numbers, more Gemma forwards
   # skip_rows auto: start after the rows each BSF recorded as read (rows_consumed). For a
   # run with no record (old runs): its token budget plus resume_margin_buffers shuffle buffers
   # (an estimate that covers about 64 resumes; skipping is tokenise-only).

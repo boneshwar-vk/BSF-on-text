@@ -6,6 +6,8 @@
         --tokens 1e6 --control-from topk
 
 For each layer: 1M held-out tokens are harvested once into host RAM (bf16, about 7 GB).
+The dictionaries are then loaded one at a time: a block featurizer with its untrained
+copy, or the control featurizer. Gemma and two dictionaries are the most the GPU holds.
 Every featurizer with unit size > 1 gets, per block, the statistics defined in
 bsf_text/block_rank.py: participation ratio and stable rank in the output metric, the
 code-space ratio, the whitened line index and the presence. The summary gives the shares
@@ -49,11 +51,11 @@ import numpy as np
 import torch
 
 from bsf_text.block_rank import (LINE_BUNDLED, LINE_CONTINUOUS, MULTI_DIM_THRESHOLD, PRESENCE_MIN,
-                                 PRESENCE_RADIUS, SHARES, STATS, analyse_layer, summarize_units)
+                                 PRESENCE_RADIUS, SHARES, STATS, Lazy, analyse_layer, summarize_units)
 from bsf_text.bsf import load_manifest, resolve_path
 from bsf_text.config import load_config
 from bsf_text.evaltext import harvest_tokens, heldout_rows, resolve_skip_rows
-from bsf_text.featurizers import load_featurizer, parse_specs, spec_layers
+from bsf_text.featurizers import load_featurizer, parse_specs, spec_layers, spec_unit_size
 from bsf_text.seeds import seed_everything
 
 p = argparse.ArgumentParser()
@@ -117,7 +119,11 @@ for layer in layers:
     acts, _, _ = harvest_tokens(g, rows, layer, int(a.tokens),
                                 batch_rows=int(ev.text.seqs_per_forward))
     print(f"L{layer}: {len(acts):,} tokens")
-    feats = [load_featurizer(s, layer, dev, need_decoder=True, verify=cfg.bsf.verify_sha256, cfg=cfg)
+    # The activations are in host RAM, so nothing needs every dictionary on the GPU: each
+    # block featurizer (with its untrained copy) and the control are loaded in turn.
+    feats = [Lazy(s.name, spec_unit_size(s),
+                  lambda s=s: load_featurizer(s, layer, dev, need_decoder=True,
+                                              verify=cfg.bsf.verify_sha256, cfg=cfg))
              for s in specs if layer in spec_layers(s, cfg.activations.n_layers)]
     ctrl = next((f for f in feats if f.name == a.control_from), None)
     sizes = {}
@@ -144,8 +150,6 @@ for layer in layers:
               f"continuous {fmt(sh['frac_continuous'])}  bundled {fmt(sh['frac_bundled'])}  "
               f"present and continuous {fmt(sh['frac_present_continuous'])}  (line_index median "
               f"over {sh['n_multi_dim']} multi-dim blocks: {fmt(s['line_index']['q50'])})")
-    for f in feats:
-        f.free()
     del acts
 
 (out / "block_rank.json").write_text(json.dumps(

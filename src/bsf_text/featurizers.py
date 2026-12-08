@@ -89,6 +89,14 @@ def spec_layers(spec: FeaturizerSpec, n_layers: int = 42) -> list:
     return list(range(n_layers))
 
 
+def spec_unit_size(spec: FeaturizerSpec) -> int:
+    """Coordinates per unit, known without loading any weights: the manifest's block size
+    for a BSF, 1 for Gemma Scope and for raw."""
+    if spec.kind == "bsf":
+        return int(load_manifest(spec.arg)["group_size"])
+    return 1
+
+
 def public_path(p) -> str:
     """A path that is safe to store in results: repo-relative inside the repo, else the
     file name only (no home directories or machine names in outputs)."""

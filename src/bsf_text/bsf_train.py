@@ -2,7 +2,7 @@
 
 Gemma Scope SAEs came pre-trained; a BSF for Gemma-2-9B does not exist, so we train
 one per layer. The vendored `bsf.train()` needs the whole (N, d) matrix in host RAM
-as fp32 (1M tokens = 14 GB at d=3584), so this module streams instead:
+as fp32 (1M tokens = 13 GiB at d=3584), so this module streams instead:
 
     text stream (FineWeb, never HaluEval/TriviaQA)
       -> packed [BOS] + 1023-token rows -> Gemma forward (eager attention)
@@ -21,6 +21,7 @@ after the deepest hooked layer. mu_l and s_l are estimated once, on the first
 `eval_tokens` of the stream) is never trained on and gives nMSE / L0 / dead blocks.
 """
 from __future__ import annotations
+import contextlib
 import json
 import math
 import re
@@ -32,6 +33,7 @@ import torch
 
 from .auxk import auxk_options, topk_loss
 from .bsf import (build_bsf, save_checkpoint, sha256_file, update_manifest, variant_name,
+                  with_opt_defaults,
                   BSF_COMMIT, BSF_UPSTREAM, HOOK, TOPK_VARIANTS, _atomic_write_json)
 from .config import REPO_ROOT
 
@@ -337,6 +339,14 @@ def train_opts(bcfg, tcfg) -> dict:
     if track not in DEAD_TRACK:
         raise ValueError(f"bsf.train.dead_track must be one of {DEAD_TRACK}, got {track!r}")
     bs = getattr(tcfg, "batch_size", None)
+    # Keys added after the first release are written only when they differ from the value
+    # that reproduces it, so a default run is accepted by an earlier release too
+    # (bsf.with_opt_defaults fills them in for comparisons).
+    if ax["batch_frac"] == 1.0:
+        ax = {k: v for k, v in ax.items() if k != "batch_frac"}
+    later = {}
+    if getattr(tcfg, "all_dead_from_step", None) is not None:
+        later["all_dead_from_step"] = int(tcfg.all_dead_from_step)
     return {"lr": float(tcfg.lr), "batch_size": None if bs is None else int(bs),
             "schedule": str(getattr(tcfg, "schedule", "onecycle")),
             "warmup": float(getattr(tcfg, "warmup", 0.05)),
@@ -347,7 +357,7 @@ def train_opts(bcfg, tcfg) -> dict:
             # global: the old behaviour, initialisation drawn from the run's RNG in layer
             # order. per_layer: drawn from (seed, layer), set when --seed is given.
             "init_seed": "per_layer" if bool(getattr(tcfg, "seed_per_layer", False)) else "global",
-            "auxk": ax}
+            "auxk": ax, **later}
 
 
 def make_trainer(layer: int, cfg, tcfg, d: int, total_steps: int, device: str):
@@ -399,6 +409,8 @@ class LayerTrainer:
         self.tokens = 0
         self.last_fire = torch.zeros(self.model.n_groups, dtype=torch.long, device=device)
         self.dead_window = int(getattr(tcfg, "dead_window_tokens", 10_000_000))
+        # memory check only: from this step on (1-based) every block counts as dead
+        self.all_dead_from = self.train_opts.get("all_dead_from_step")
 
     def set_norm(self, mu: torch.Tensor, scale: float) -> None:
         self.mu, self.scale = mu.to(self.device, torch.float32), float(scale)
@@ -434,7 +446,7 @@ class LayerTrainer:
         dead = self.dead_mask()
         recon, aux, fired, n_aux = topk_loss(
             self.model, xin, xn, dead if ax["enabled"] else None,
-            ax["k"] if ax["enabled"] else 0, ax["select"])
+            ax["k"] if ax["enabled"] else 0, ax["select"], ax.get("batch_frac", 1.0))
         loss = recon + ax["alpha"] * aux if n_aux else recon
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -450,7 +462,14 @@ class LayerTrainer:
     def dead_mask(self) -> torch.Tensor:
         """[G] bool: no activation in the last dead_window tokens. Nothing is dead before
         the first window has passed (as in Gao et al.); dead_frac() keeps its old rule."""
+        if self.forced_dead():
+            return torch.ones_like(self.last_fire, dtype=torch.bool)
         return (self.tokens - self.last_fire) > self.dead_window
+
+    def forced_dead(self) -> bool:
+        """Memory check (all_dead_from_step): is the step about to be taken one on which
+        every block counts as dead?"""
+        return self.all_dead_from is not None and self.step + 1 >= self.all_dead_from
 
     def dead_frac(self) -> float:
         """Blocks with no activation in the last dead_window tokens (sampled every 10 steps,
@@ -483,7 +502,7 @@ class LayerTrainer:
                                "(token budget changed). Use --overwrite.")
         mine = self.train_opts
         if "train_opts" in st:
-            theirs, ours = st["train_opts"], mine
+            theirs, ours = with_opt_defaults(st["train_opts"]), with_opt_defaults(mine)
         else:                                   # written before train_opts existed
             theirs = _OLD_OPTS
             ours = {"schedule": mine["schedule"], "dead_track": mine["dead_track"],
@@ -500,6 +519,120 @@ class LayerTrainer:
         self.set_norm(st["mu"], st["scale"])
         self.last_fire = st["last_fire"].to(self.device)
         return st
+
+
+GIB = 2 ** 30                      # nvidia-smi shows MiB; MiB / 1024 = GiB
+# what PyTorch raises when a GPU allocation fails (the name moved between versions)
+OOM_ERRORS = tuple({getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError),
+                    torch.cuda.OutOfMemoryError})
+
+
+def _same_card(a, b) -> bool:
+    """True if two devices are one card: "cuda" is the current device, usually cuda:0."""
+    a, b = torch.device(a), torch.device(b)
+    if a.type != b.type:
+        return False
+    if a.type != "cuda":
+        return True
+    cur = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    return (cur if a.index is None else a.index) == (cur if b.index is None else b.index)
+
+
+def gpu_peaks(device, gemma_device=None) -> dict:
+    """Peak GPU memory of this PROCESS since it started, in GiB (bytes / 2**30, the unit
+    nvidia-smi shows as MiB / 1024).
+
+    {"gpu_alloc_gib": tensors, "gpu_reserved_gib": what the allocator holds, the figure to
+    compare with the card} for the training device. If Gemma sits on another GPU
+    (--train-device), its two peaks follow as "gemma_gpu_alloc_gib" and
+    "gemma_gpu_reserved_gib"; otherwise Gemma is included in the first two. {} for a CPU
+    training device. Reading the counters changes nothing in the run."""
+    if not torch.cuda.is_available():
+        return {}
+    out = {}
+    for prefix, d in (("", device), ("gemma_", gemma_device)):
+        if d is None:
+            continue
+        dev = torch.device(d)
+        if dev.type != "cuda" or (prefix and _same_card(dev, device)):
+            continue
+        out[f"{prefix}gpu_alloc_gib"] = torch.cuda.max_memory_allocated(dev) / GIB
+        out[f"{prefix}gpu_reserved_gib"] = torch.cuda.max_memory_reserved(dev) / GIB
+    return out
+
+
+def _peaks_text(pk: dict) -> str:
+    if "gpu_alloc_gib" not in pk:
+        return ""
+    s = (f"  peak GPU memory {pk['gpu_alloc_gib']:.1f} GiB allocated, "
+         f"{pk['gpu_reserved_gib']:.1f} GiB reserved")
+    if "gemma_gpu_reserved_gib" in pk:
+        s += (f" on the training device; Gemma's device {pk['gemma_gpu_alloc_gib']:.1f} / "
+              f"{pk['gemma_gpu_reserved_gib']:.1f} GiB")
+    return s
+
+
+# --------------------------------------------------------------- Gemma trimming
+def _module_device(mod):
+    p = next(mod.parameters(), None)
+    return None if p is None else p.device
+
+
+def trim_plan(model, deepest: int) -> list:
+    """[(name, module)] that a forward cut after layer `deepest` never runs: the decoder
+    layers above it and the final norm. The embedding and the tied lm_head stay."""
+    blocks = model.model.layers
+    out = [(f"layers.{i}", blocks[i]) for i in range(int(deepest) + 1, len(blocks))]
+    norm = getattr(model.model, "norm", None)
+    if isinstance(norm, torch.nn.Module):
+        out.append(("norm", norm))
+    return out
+
+
+@contextlib.contextmanager
+def trimmed_gemma(model, deepest: int, park="cpu"):
+    """While the block runs, the parts of Gemma above layer `deepest` sit on `park`.
+
+    `harvest` stops the forward after the deepest hooked layer, so these modules are
+    never called while a group trains: moving them changes no number. They are moved
+    back when the block ends, also after an exception. Yields
+    {"gemma_trimmed_layers": n, "gemma_trimmed_gib": parameter GiB moved off the device}.
+
+    Refuses a model that accelerate has spread over several devices (hf_device_map with
+    more than one entry value): its hooks would move tensors back and forth.
+    """
+    devmap = getattr(model, "hf_device_map", None)
+    if devmap and len({str(v) for v in devmap.values()}) > 1:
+        raise RuntimeError("--trim-gemma needs Gemma on one device, but hf_device_map has "
+                           f"{sorted({str(v) for v in devmap.values()})}. Load it with "
+                           "device_map={'': 0} (model.load_gemma does), or drop --trim-gemma.")
+    hooked = [n for n, mod in trim_plan(model, deepest) if hasattr(mod, "_hf_hook")]
+    if hooked:
+        raise RuntimeError(f"--trim-gemma: {hooked[:3]} carry accelerate hooks, which move "
+                           "tensors between devices on every call. Drop --trim-gemma.")
+    moved = []                                            # (module, the device it came from)
+    info = {"gemma_trimmed_layers": 0, "gemma_trimmed_gib": 0.0}
+    try:
+        for name, mod in trim_plan(model, deepest):
+            home = _module_device(mod)
+            if home is None:
+                continue
+            moved.append((mod, home))
+            mod.to(park)
+            info["gemma_trimmed_layers"] += name.startswith("layers.")
+            info["gemma_trimmed_gib"] += sum(p.numel() * p.element_size() for p in mod.parameters()) / GIB
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()                      # give the blocks back to the card
+        yield info
+    finally:
+        failed = None                  # try every module: one failure must not strand the rest
+        for mod, home in moved:
+            try:
+                mod.to(home)
+            except Exception as ex:
+                failed = failed or ex
+        if failed is not None:
+            raise failed
 
 
 # --------------------------------------------------------------- layout
@@ -545,7 +678,8 @@ def manifest_meta(cfg, run_name: str, tcfg, tokens_per_layer: int) -> dict:
 
 def finalize_layer(trainer: LayerTrainer, run_dir: Path, ev: dict, cfg, run_name: str,
                    tcfg, tokens_per_layer: int, manifest_path,
-                   rows_consumed: int | None = None, eval_rows: int | None = None) -> dict:
+                   rows_consumed: int | None = None, eval_rows: int | None = None,
+                   peaks: dict | None = None) -> dict:
     d = layer_dir(run_dir, trainer.layer)
     meta = {"layer": trainer.layer, "tokens_trained": trainer.tokens, "steps": trainer.step,
             "dataset": tcfg.dataset, "dataset_config": getattr(tcfg, "dataset_config", None),
@@ -559,7 +693,8 @@ def finalize_layer(trainer: LayerTrainer, run_dir: Path, ev: dict, cfg, run_name
               dead_frac_def="held-out slice, never fired",
               dead_frac_train_window_def=("no activation in the last dead_window_tokens of "
                                           "training; checked every 10 steps (sampled) or "
-                                          "every step (exact)"))
+                                          "every step (exact)"),
+              **(peaks or {}))                 # gpu_alloc_gib, gpu_reserved_gib (GPU runs only)
     _atomic_write_json(d / "eval.json", ev)
     entry = {"dir": _rel(d), "weights": wfile.name, "sha256": sha256_file(wfile),
              "tokens": trainer.tokens, "nmse": ev["nmse"], "l0_blocks": ev["l0_blocks"],
@@ -581,9 +716,31 @@ def finalize_layer(trainer: LayerTrainer, run_dir: Path, ev: dict, cfg, run_name
 def train_group(gemma, layers: List[int], cfg, tcfg, run_dir: Path, run_name: str,
                 tokens_per_layer: int, manifest_path, resume: bool = True,
                 max_steps: int | None = None) -> None:
-    """Train the BSFs for `layers` concurrently off one Gemma token stream."""
+    """Train the BSFs for `layers` concurrently off one Gemma token stream.
+
+    The dictionaries, their optimisers, the evaluation and the checkpoints live on
+    `bsf.train.device` (--train-device); Gemma stays where it was loaded; the shuffle
+    buffers and the held-out slice are in host RAM. With `bsf.train.trim_gemma`
+    (--trim-gemma) the parts of Gemma above the deepest layer of the group are parked on
+    the CPU while the group trains (trimmed_gemma): no number changes.
+    """
+    if not bool(getattr(tcfg, "trim_gemma", False)):
+        return _train_group(gemma, layers, cfg, tcfg, run_dir, run_name, tokens_per_layer,
+                            manifest_path, resume, max_steps, {})
+    with trimmed_gemma(gemma.model, max(layers)) as trim:
+        print(f"  --trim-gemma: {trim['gemma_trimmed_layers']} layers above layer {max(layers)} "
+              f"and the final norm are on the CPU while this group trains "
+              f"({trim['gemma_trimmed_gib']:.1f} GiB of parameters)")
+        return _train_group(gemma, layers, cfg, tcfg, run_dir, run_name, tokens_per_layer,
+                            manifest_path, resume, max_steps, trim)
+
+
+def _train_group(gemma, layers: List[int], cfg, tcfg, run_dir: Path, run_name: str,
+                 tokens_per_layer: int, manifest_path, resume: bool, max_steps: int | None,
+                 trim: dict) -> None:
     assert_generic_dataset(tcfg.dataset, getattr(tcfg, "dataset_config", None))
     dev = str(getattr(tcfg, "device", "cuda:0"))
+    peaks = lambda: {**gpu_peaks(dev, gemma.device), **trim}
     bs = int(tcfg.batch_size)
     ctx = int(tcfg.ctx)
     d = int(cfg.activations.d_model)
@@ -629,7 +786,7 @@ def train_group(gemma, layers: List[int], cfg, tcfg, run_dir: Path, run_name: st
     ck = {l: layer_dir(run_dir, l) / "ckpt.pt" for l in layers}
     if resume and all(p.exists() for p in ck.values()):
         # Keep the two numbers only. Holding the loaded dicts would keep a second copy of
-        # every model's weights on the device for the whole resumed run (3.8 GB per layer
+        # every model's weights on the device for the whole resumed run (3.5 GiB per layer
         # at 131,072 atoms), memory a fresh run does not need.
         sts = {}
         for l in layers:
@@ -676,17 +833,27 @@ def train_group(gemma, layers: List[int], cfg, tcfg, run_dir: Path, run_name: st
     logs = {l: open(layer_dir(run_dir, l) / "train_log.jsonl", "a") for l in layers}
     step = trainers[layers[0]].step
     stop = total if max_steps is None else min(total, step + int(max_steps))
+    step0, t_loop = step, time.time()           # for s_per_step: this session's steps only
+    # memory check (all_dead_from_step): one extra record on the last step before every
+    # block is counted as dead, so the log holds the peak without and with AuxK at work
+    last_base = (trainers[layers[0]].all_dead_from or 0) - 1
     try:
         while step < stop:
             refill()
             infos = {l: trainers[l].train_step(bufs[l].batch(bs)) for l in layers}
             step += 1
-            if step % log_every == 0 or step == stop:
+            if step % log_every == 0 or step == stop or step == last_base:
                 for l in layers:
                     tr = trainers[l]
                     rec = {"step": step, "tokens": tr.tokens, "lr": tr.sched.get_last_lr()[0],
                            "dead_frac": tr.dead_frac(), "elapsed_s": time.time() - t0,
-                           **infos[l]}
+                           # seconds per step of the loop of this session (Gemma forwards
+                           # included, the first buffer fill not), and the process's peak
+                           # GPU memory so far
+                           "s_per_step": (time.time() - t_loop) / max(1, step - step0),
+                           **peaks(), **infos[l]}
+                    if tr.all_dead_from is not None:
+                        rec["phase"] = "all_dead" if step >= tr.all_dead_from else "base"
                     if eval_every and step % eval_every == 0:
                         rec["heldout"] = evaluate(tr.model, tr.mu, tr.scale,
                                                   holdout[l][:16384], dev, bs)
@@ -705,14 +872,17 @@ def train_group(gemma, layers: List[int], cfg, tcfg, run_dir: Path, run_name: st
     if step < total:                                     # --max-steps debug stop
         for l in layers:
             trainers[l].save_ckpt(ck[l], {"rows_consumed": consumed, "layer": l})
-        print(f"  stopped at step {step}/{total} (--max-steps); checkpoint saved, not finalised")
+        print(f"  stopped at step {step}/{total} (--max-steps); checkpoint saved, not finalised"
+              + _peaks_text(peaks()))
         return
     for l in layers:
         ev = evaluate(trainers[l].model, trainers[l].mu, trainers[l].scale, holdout[l], dev, bs)
         e = finalize_layer(trainers[l], run_dir, ev, cfg, run_name, tcfg, tokens_per_layer,
-                           manifest_path, consumed, eval_rows)
+                           manifest_path, consumed, eval_rows, peaks())
         print(f"  L{l} DONE  nMSE={e['nmse']:.4f}  L0={e['l0_blocks']:.2f} blocks  "
               f"dead={e['dead_frac']:.3f}  -> {e['dir']}")
+    if gpu_peaks(dev, gemma.device):
+        print(f"  group {layers} done." + _peaks_text(peaks()))
     for l in layers:
         trainers[l].model.cpu()
     del trainers

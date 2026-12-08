@@ -15,13 +15,20 @@ stage1.zone_mode original | paper | fixed.
 
 Optimisation flags (defaults = the config = the old recipe): --seed, --lr, --batch-size,
 --schedule, --lr-end, --warmup-steps, --recipe paper, --auxk [--auxk-k --auxk-alpha
---auxk-select], --dead-track, --dead-window-tokens, --eval-every, --variant relu_topk.
+--auxk-select --auxk-batch-frac], --dead-track, --dead-window-tokens, --eval-every,
+--variant relu_topk, --min-free-gb, --train-device, --trim-gemma.
 The flags are defined in bsf_text/train_cli.py; the named runs of the experiment plan
 are in configs/plan/presets.yaml (scripts/run_plan.py prints the commands).
 
 Holds Gemma AND layers_per_pass BSFs on the GPU at once, deliberately breaking the
 "never co-resident" habit of 02 (disk caching 200M tokens x 42 layers is ~60 TB).
 Resumable: rerunning skips finished layers and resumes a group from its ckpt.pt.
+
+GPU memory: an estimate is printed before anything is loaded (bsf_text/memory.py; also
+with --dry-run). If the GPU runs out of memory the script prints what can be done and
+exits with code 12. --train-device cuda:1 puts the dictionaries on a second card;
+--trim-gemma parks the layers of Gemma that are never run on the CPU. Neither changes a
+number, and neither is stored with the run: a run can be resumed with or without them.
 """
 import json, subprocess, time
 from pathlib import Path
@@ -32,8 +39,11 @@ from bsf_text.config import load_config, log_decision
 from bsf_text.seeds import seed_everything
 from bsf_text.bsf import load_manifest, check_manifest_compatible
 from bsf_text.bsf_train import (resolve_layers, assert_generic_dataset, is_done,
-                                layer_dir, train_group, manifest_meta, train_opts)
+                                layer_dir, train_group, manifest_meta, train_opts, OOM_ERRORS)
 from bsf_text.train_cli import build_parser, apply_overrides, layer_groups
+from bsf_text.auxk import auxk_options
+from bsf_text.memory import OOM_EXIT_CODE, describe, group_estimate, oom_message
+from bsf_text.runtime import is_auto
 
 a = build_parser().parse_args()
 
@@ -64,13 +74,26 @@ print(f"corpus {t.dataset} [{getattr(t, 'dataset_config', None)}] ctx={t.ctx}, "
       f"{tokens:,} tokens/layer = {steps:,} steps of {t.batch_size}")
 print(f"layers ({len(layers)}): {layers}")
 print(f"to train ({len(todo)}): {todo}  in {len(groups)} group(s) of <= {k}")
-ax = opts["auxk"]
+ax = auxk_options(b, t)
 print(f"seed {cfg.seed}  lr {opts['lr']:g}  schedule {opts['schedule']}"
       + (f" (warm-up {opts['warmup_steps']} steps, end {opts['lr_end']:g})"
          if opts["schedule"] == "cosine" else f" (warm-up {opts['warmup']:g} of the run)")
       + f"  dead_track {opts['dead_track']}  auxk "
-      + (f"on (select {ax['select']}, k {ax['k']} blocks, alpha {ax['alpha']:.4g})"
-         if ax["enabled"] else "off"))
+      + (f"on (select {ax['select']}, k {ax['k']} blocks, alpha {ax['alpha']:.4g}"
+         + (f", aux term on {ax['batch_frac']:g} of each batch" if ax["batch_frac"] < 1 else "") + ")"
+         if ax["enabled"] else "off")
+      + ("  every block counts as dead (memory test)" if opts["dead_window_tokens"] < 0 else "")
+      + (f"  every block counts as dead from step {t.all_dead_from_step} (memory test)"
+         if getattr(t, "all_dead_from_step", None) else ""))
+# The estimate is pure arithmetic: also printed by --dry-run. It is made for the group
+# that needs most: the layers actually trained together (not layers_per_pass if fewer
+# are left) and, with --trim-gemma, the deepest layer, above which least can be parked.
+est = group_estimate(cfg, groups or layer_groups(layers, layers, k))
+print(describe(est))
+print(f"devices: Gemma on cuda:0, the dictionaries on {t.device}"
+      + ("; --trim-gemma on" if getattr(t, "trim_gemma", False) else ""))
+print(f"preflight: min_free_gb = {t.min_free_gb}"
+      + ("" if is_auto(t.min_free_gb) else " (a fixed threshold; `auto` uses the estimate above)"))
 print(f"manifest -> {manifest_path}")
 # Fail now, not after hours of training, if the manifest belongs to another run.
 check_manifest_compatible(manifest_path, manifest_meta(cfg, run_name, t, tokens))
@@ -80,10 +103,10 @@ if not todo:
     print("nothing to do (all requested layers finished; --overwrite to retrain)")
     raise SystemExit(0)
 
-from bsf_text.runtime import preflight
+from bsf_text.runtime import card_gib, preflight
 from bsf_text.model import load_gemma
 
-preflight(float(t.min_free_gb), 0)
+preflight(t.min_free_gb, 0, estimate=est, train_device=t.device)
 run_dir.mkdir(parents=True, exist_ok=True)
 try:
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cfg.paths.root,
@@ -108,10 +131,17 @@ if a.overwrite:
 
 g = load_gemma(cfg)                                    # eager attention, asserted in load_gemma
 g.model.requires_grad_(False)
-for gi, grp in enumerate(groups):
-    print(f"\n=== group {gi + 1}/{len(groups)}: layers {grp} ===")
-    train_group(g, grp, cfg, t, run_dir, run_name, tokens, manifest_path,
-                resume=not a.overwrite, max_steps=a.max_steps)
+try:
+    for gi, grp in enumerate(groups):
+        print(f"\n=== group {gi + 1}/{len(groups)}: layers {grp} ===")
+        train_group(g, grp, cfg, t, run_dir, run_name, tokens, manifest_path,
+                    resume=not a.overwrite, max_steps=a.max_steps)
+except OOM_ERRORS as e:
+    # No traceback: say what happened and what can be done, and leave with a code of its
+    # own, so that scripts/run_plan.py can tell "out of memory" from any other failure.
+    print(f"\nOUT OF MEMORY on the GPU: {str(e).splitlines()[0][:300]}")
+    print(oom_message(est, card_gib(t.device)))
+    raise SystemExit(OOM_EXIT_CODE)
 
 done = [l for l in layers if is_done(run_dir, l)]
 print(f"\nfinished layers: {done}")

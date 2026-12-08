@@ -415,6 +415,24 @@ def untrained_like(feat: Featurizer, seed: int = 0):
 CONTROL_KINDS = ("random_sparse", "coactive_sparse", "random_dense", "coactive_dense")
 
 
+class Lazy:
+    """A featurizer that `analyse_layer` loads when it needs it and frees right after:
+    name and unit size are known beforehand (from the manifest), the weights are not on
+    the device until then. With these, one block featurizer (and its untrained copy) or
+    the control featurizer is on the device at a time."""
+
+    def __init__(self, name: str, unit_size: int, load):
+        self.name, self.unit_size, self.load = name, int(unit_size), load
+
+    def free(self) -> None:
+        pass
+
+
+def _open(h):
+    """(featurizer, loaded here?) for a Featurizer or a Lazy handle."""
+    return (h.load(), True) if isinstance(h, Lazy) else (h, False)
+
+
 # ------------------------------------------------------------------ one layer
 @torch.no_grad()
 def analyse_layer(feats: list, acts: torch.Tensor, control_from: Featurizer | None = None,
@@ -430,11 +448,15 @@ def analyse_layer(feats: list, acts: torch.Tensor, control_from: Featurizer | No
     random_dense_S<S>,  coactive_dense_S<S>    the same groups with un-gated codes, the
                                                like-for-like control (see PseudoBlocks)
     `sizes`, if a dict is given, receives {name: unit size}.
+    `feats` and `control_from` may be `Lazy` handles: each is then loaded when its turn
+    comes and freed after it, and a featurizer that is neither a block featurizer nor
+    the control is never loaded. The results are the same either way.
     """
     out = {}
     sizes = {} if sizes is None else sizes
     blocks = [f for f in feats if f.unit_size > 1]
-    for f in blocks:
+    for h in blocks:
+        f, owned = _open(h)
         for g in (f, untrained_like(f, seed) if untrained else None):
             if g is None:
                 continue
@@ -444,10 +466,13 @@ def analyse_layer(feats: list, acts: torch.Tensor, control_from: Featurizer | No
             sizes[g.name] = g.unit_size
             if g is not f:
                 g.free()
+        if owned:
+            f.free()
     if control_from is None or not blocks:
         return out
     if control_from.unit_size != 1:
         raise ValueError(f"--control-from {control_from.name!r} must have unit size 1")
+    control_from, owned = _open(control_from)
     fire = torch.zeros(control_from.n_units, dtype=torch.long)
     for i in range(0, len(acts), chunk):
         fire += (control_from.encode(acts[i:i + chunk].float()).norm(dim=-1) > 0).sum(0).cpu()
@@ -473,4 +498,6 @@ def analyse_layer(feats: list, acts: torch.Tensor, control_from: Featurizer | No
                 m, lm = accumulate(pb, acts, chunk, L)
                 out[name] = effective_dims(m, L, min_count, lm)
                 sizes[name] = S
+    if owned:
+        control_from.free()
     return out

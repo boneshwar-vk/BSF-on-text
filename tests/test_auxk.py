@@ -183,7 +183,7 @@ def test_fired_from_codes_not_mask():
 def test_auxk_options_defaults():
     t = SimpleNamespace()
     o = auxk_options(SimpleNamespace(l0=8, group_size=4), t)
-    assert o == {"enabled": False, "k": 128, "alpha": 1 / 32, "select": "dead"}
+    assert o == {"enabled": False, "k": 128, "alpha": 1 / 32, "select": "dead", "batch_frac": 1.0}
     o = auxk_options(SimpleNamespace(l0=32, group_size=1), t)
     assert o["k"] == 512 and o["alpha"] == 1 / 32              # Gao et al.: 1/k, 512 latents
     # one over the ACTIVE COORDINATES: the same weight for every block size at 32 coordinates
@@ -193,7 +193,7 @@ def test_auxk_options_defaults():
     assert auxk_options(SimpleNamespace(l0=11, group_size=3), t)["alpha"] == pytest.approx(1 / 33)
     t = SimpleNamespace(auxk=SimpleNamespace(enabled=True, k=None, alpha=None, select="runner_up"))
     o = auxk_options(SimpleNamespace(l0=8, group_size=4), t)
-    assert o == {"enabled": True, "k": 8, "alpha": 1 / 32, "select": "runner_up"}
+    assert o == {"enabled": True, "k": 8, "alpha": 1 / 32, "select": "runner_up", "batch_frac": 1.0}
     t = SimpleNamespace(auxk={"enabled": True, "k": 7, "alpha": 0.5, "select": "dead"})
     assert auxk_options(SimpleNamespace(l0=8, group_size=4), t)["k"] == 7
     with pytest.raises(ValueError):

@@ -16,7 +16,9 @@ Inputs (the ORIGINAL run's artifacts, read-only):
 Definitions: bsf_text/energy.py (energy, leave-one-question-out centroid) and
 bsf_text/stats.py (metrics, shared question bootstrap, paired differences). The row
 score is the plain mean of the energies over the layer set, as in the earlier analysis.
---layers 23-35 with a Gemma Scope featurizer reproduces that analysis.
+The computation itself is in bsf_text/downstream.py. scripts/18_repro_check.py runs it
+for Gemma Scope at layers 23-35 over every cached position and both label sets, and
+says which combination reproduces the earlier analysis: use that --variant here.
 
 Writes to --out (default results/downstream), with _<tag> if --tag is given:
     downstream.json, downstream.csv (featurizer,layer_set,metric,value,ci_lo,ci_hi),
@@ -27,20 +29,14 @@ Writes to --out (default results/downstream), with _<tag> if --tag is given:
 """
 import argparse
 import csv
-import hashlib
 import json
 
-import numpy as np
-
-from bsf_text import kle_io
 from bsf_text.bsf import resolve_path
 from bsf_text.bsf_train import resolve_layers
 from bsf_text.config import load_config
-from bsf_text.energy import compute_energies
-from bsf_text.featurizers import (featurizer_identity, load_featurizer, parse_specs, public_path,
-                                  spec_layers)
-from bsf_text.stats import (METRICS, ci95, downstream_metrics, holm, holm_floor, paired_diff,
-                            summarise)
+from bsf_text.downstream import featurizer_energies, load_inputs, set_metrics
+from bsf_text.featurizers import parse_specs, public_path
+from bsf_text.stats import METRICS, ci95, holm, holm_floor, paired_diff, summarise
 
 p = argparse.ArgumentParser()
 p.add_argument("--config", default=None)
@@ -82,58 +78,15 @@ out.mkdir(parents=True, exist_ok=True)
 sfx = f"_{a.tag}" if a.tag else ""
 
 # ---------------------------------------------------------------- inputs
-from pathlib import Path
-
-recs = kle_io.load_records(kle_out, a.labels)
-X = np.load(Path(kle_out) / f"resid_{variant}.npy", mmap_mode="r")
-N = X.shape[0]
-assert N == len(recs), f"{N} cached rows but {len(recs)} records"
-acc = np.array([r["accuracy"] for r in recs], float)
-is_ml = np.array([r["is_most_likely"] for r in recs], bool)
-groups = np.array(kle_io.question_groups(recs))
-correct = ~is_ml & (acc > thr)                       # centroid rows: sampled and right
-print(f"{N} generations, {int(correct.sum())} in the centroid, {len(set(groups.tolist()))} questions")
-files = kle_io.find_run_files(kle_run)
-if "uncertainty" not in files:
-    raise SystemExit(f"uncertainty_measures.pkl not found under {Path(kle_run).name} or its files/")
-tab = kle_io.measure_table(kle_io.load_uncertainty(files["uncertainty"]))
-if measure not in tab:
-    raise SystemExit(f"measure {measure!r} not in uncertainty_measures.pkl; have e.g. {sorted(tab)[:8]}")
-kle = np.asarray(tab[measure], float)
-sig = hashlib.sha256(correct.tobytes() + groups.astype(np.int64).tobytes()).hexdigest()[:16]
+inp = load_inputs(kle_out, kle_run, variant, a.labels, measure, thr)
+recs, kle = inp["recs"], inp["kle"]
 
 # ---------------------------------------------------------------- energies
 E = {}
 meta = {}
 for s in specs:
-    have = spec_layers(s, int(cfg.activations.n_layers))
-    missing = [l for l in layers if l not in have]
-    if missing:
-        raise SystemExit(f"featurizer {s.name!r} has no layer(s) {missing}")
-    cache = out / f"energy_{s.name}_{variant}.npz"
-    # what the cached energies belong to: rows, labels, feature space, and the CONTENT of
-    # the weights (file hashes, not file names: two files with one name must not collide)
-    ident = hashlib.sha256(json.dumps([sig, s.opts.get("space"),
-                                       featurizer_identity(s, layers, cfg)]).encode()).hexdigest()[:16]
-    load = lambda l, s=s: load_featurizer(s, l, dev, need_decoder=False,
-                                          verify=cfg.bsf.verify_sha256, cfg=cfg)
-    z = np.load(cache, allow_pickle=False) if cache.exists() and not a.recompute else None
-    if z is not None and str(z["ident"]) == ident and z["layers"].tolist() == layers:
-        cols = list(range(len(layers)))
-        E[s.name] = {"loo": z["E_loo"][:, cols], "full": z["E_full"][:, cols]}
-        meta[s.name] = {"space": str(z["space"]), "describe": str(z["describe"]), "kind": s.kind}
-        print(f"{s.name}: energies from cache")
-        continue
-    print(f"{s.name}: computing energies at layers {layers}")
-    f0 = load(layers[0])
-    desc = f0.describe
-    f0.free()
-    E_loo, E_full, space, _ = compute_energies(load, X, layers, correct, groups,
-                                               s.opts.get("space"), a.batch)
-    np.savez(cache, E_loo=E_loo, E_full=E_full, layers=np.array(layers), space=space, ident=ident,
-             describe=desc)
-    E[s.name] = {"loo": E_loo, "full": E_full}
-    meta[s.name] = {"space": space, "describe": desc, "kind": s.kind}
+    E[s.name], meta[s.name] = featurizer_energies(
+        s, inp, layers, cfg, dev, out / f"energy_{s.name}_{variant}.npz", a.recompute, a.batch)
 
 # ---------------------------------------------------------------- metrics
 name_of = lambda ls: "L" + "+".join(str(l) for l in ls) if len(ls) <= 4 else f"L{ls[0]}-{ls[-1]}x{len(ls)}"
@@ -144,8 +97,7 @@ res, idx = {}, None
 for s in specs:
     res[s.name] = {}
     for set_name, cols in sets.items():
-        g_row = E[s.name][a.centroid][:, cols].mean(1)            # plain mean over the layer set
-        r = downstream_metrics(g_row, recs, kle, idx, boot, cv_repeats, seed, thr)
+        r = set_metrics(E[s.name], cols, inp, a.centroid, idx, boot, cv_repeats, seed, thr)
         idx = r["idx"]                                            # shared by everything below
         res[s.name][set_name] = r
         pt = r["point"]

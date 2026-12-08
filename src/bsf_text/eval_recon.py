@@ -183,10 +183,16 @@ def raw_self_check(gemma, ids: torch.Tensor, layer: int, tol: float = RAW_TOL) -
 def run_eval(gemma, rows: List[torch.Tensor], n_splice_rows: int, layers: List[int],
              load_feats: Callable, batch_rows: int = 8, chunk: int = 4096, boot: int = 1000,
              seed: int = 0, checkpoints=CHECKPOINTS, log: Callable = print,
-             raw_tol: float = RAW_TOL) -> tuple:
+             raw_tol: float = RAW_TOL, max_loaded: int | None = None) -> tuple:
     """Health on all `rows`, splicing on the first `n_splice_rows` of them.
 
-    load_feats(layer) -> list of Featurizer for that layer (freed here after use).
+    load_feats: either a function layer -> list of Featurizer (all loaded at once), or a
+    list of functions layer -> Featurizer, one per featurizer. Featurizers are freed here.
+    max_loaded (needs the list form): at most that many featurizers are on the device at
+    a time. They are processed in groups, each with its own pass over the SAME rows, so
+    every number is the one the all-at-once call gives; the price is one more set of
+    model forwards per group. The layer statistics (mean, total variance, zero and mean
+    ablation) are computed once, with the first group.
     Returns (result dict, {layer: {name: per-row CE sums, "count": counts}}).
     Before anything long, `raw_self_check` runs on the first batch at every layer.
     """
@@ -205,6 +211,18 @@ def run_eval(gemma, rows: List[torch.Tensor], n_splice_rows: int, layers: List[i
             c.append(b)
         return torch.cat(s).numpy(), torch.cat(c).numpy()
 
+    def groups(layer):
+        """Lists of loaded featurizers: one list (all of them), or groups of max_loaded."""
+        if callable(load_feats):
+            if max_loaded:
+                raise ValueError("max_loaded needs load_feats as a list of per-featurizer loaders")
+            yield load_feats(layer)
+            return
+        loaders = list(load_feats)
+        n = max(1, int(max_loaded)) if max_loaded else max(1, len(loaders))
+        for i in range(0, max(1, len(loaders)), n):
+            yield [ld(layer) for ld in loaders[i:i + n]]
+
     worst = max(raw_self_check(gemma, batches[0], layer, raw_tol) for layer in layers)
     log(f"raw self-check passed at layers {list(layers)} (largest |delta CE| {worst:.2g}, "
         f"tolerance {raw_tol:g})")
@@ -216,47 +234,51 @@ def run_eval(gemma, rows: List[torch.Tensor], n_splice_rows: int, layers: List[i
            "n_splice_tokens": int(cnt.sum()), "layers": {}}
     per_row: Dict[int, dict] = {}
     for layer in layers:
-        feats = load_feats(layer)
-        stats = None
-        health = {}
-        for _, _, acts in iter_acts(gemma, rows, [layer], batch_rows):
-            x = acts[layer].float()
-            if stats is None:
-                stats = ResidStats(x.shape[1], x.device)
-                health = {f.name: Health(f.n_units, x.shape[1], f.sparse, x.device, checkpoints)
-                          for f in feats}
-            stats.update(x)
+        stats, out = None, None
+        for gi, feats in enumerate(groups(layer)):
+            health = {}
+            for _, _, acts in iter_acts(gemma, rows, [layer], batch_rows):
+                x = acts[layer].float()
+                if gi == 0 and stats is None:
+                    stats = ResidStats(x.shape[1], x.device)
+                if not health:
+                    health = {f.name: Health(f.n_units, x.shape[1], f.sparse, x.device, checkpoints)
+                              for f in feats}
+                if gi == 0:                        # layer statistics: once, with the first group
+                    stats.update(x)
+                for f in feats:
+                    for i in range(0, len(x), chunk):
+                        xc = x[i:i + chunk]
+                        z = f.encode(xc)
+                        health[f.name].update(xc, z, f.decode(z))
+            if gi == 0:
+                mean = stats.mean
+                zero, _ = ce_of(layer, lambda h: torch.zeros_like(h))
+                mabl, _ = ce_of(layer, lambda h: mean.to(h.device).expand_as(h))
+                ce_zero, ce_mean = float(zero.sum() / cnt.sum()), float(mabl.sum() / cnt.sum())
+                out = {"ce_zero": ce_zero, "ce_mean": ce_mean, "n_health_tokens": stats.n,
+                       "featurizers": {}}
+                per_row[layer] = {"clean": clean, "count": cnt, "zero": zero, "mean": mabl}
             for f in feats:
-                for i in range(0, len(x), chunk):
-                    xc = x[i:i + chunk]
-                    z = f.encode(xc)
-                    health[f.name].update(xc, z, f.decode(z))
-        mean = stats.mean
-        zero, _ = ce_of(layer, lambda h: torch.zeros_like(h))
-        mabl, _ = ce_of(layer, lambda h: mean.to(h.device).expand_as(h))
-        ce_zero, ce_mean = float(zero.sum() / cnt.sum()), float(mabl.sum() / cnt.sum())
-        out = {"ce_zero": ce_zero, "ce_mean": ce_mean, "n_health_tokens": stats.n, "featurizers": {}}
-        per_row[layer] = {"clean": clean, "count": cnt, "zero": zero, "mean": mabl}
-        for f in feats:
-            sp, _ = ce_of(layer, f.reconstruct)
-            ce_sp = float(sp.sum() / cnt.sum())
-            r = {"kind": f.kind, "describe": f.describe, "n_units": f.n_units,
-                 "unit_size": f.unit_size, **health[f.name].result(stats.ss_tot),
-                 "ce_spliced": ce_sp, **splice_metrics(ce_clean, ce_sp, ce_zero, ce_mean),
-                 "delta_ce_ci": boot_delta_ce(sp, clean, cnt, boot, seed)}
-            out["featurizers"][f.name] = r
-            per_row[layer][f.name] = sp
-            log(f"  L{layer} {f.name:12s} nMSE={r['nmse']:.4f} L0={r['l0_units']:.1f} "
-                f"dead={r['dead_frac']:.3f} dCE={r['delta_ce']:+.4f} "
-                f"FLR(zero)={r['flr_zero']:.4f} FLR(mean)={r['flr_mean']:.4f}")
-            if f.kind == "raw":                # self-check on all rows: the identity changes nothing
-                if (r["nmse"] != 0.0 or abs(r["delta_ce"]) > raw_tol
-                        or abs(r["flr_zero"] - 1) > raw_tol or abs(r["flr_mean"] - 1) > raw_tol):
-                    raise AssertionError(
-                        f"raw featurizer at L{layer}: nMSE {r['nmse']}, delta CE {r['delta_ce']}, "
-                        f"FLR(zero) {r['flr_zero']}, FLR(mean) {r['flr_mean']}; expected 0, 0, 1, 1 "
-                        f"within {raw_tol:g}. The splice hook is broken.")
-            f.free()
+                sp, _ = ce_of(layer, f.reconstruct)
+                ce_sp = float(sp.sum() / cnt.sum())
+                r = {"kind": f.kind, "describe": f.describe, "n_units": f.n_units,
+                     "unit_size": f.unit_size, **health[f.name].result(stats.ss_tot),
+                     "ce_spliced": ce_sp, **splice_metrics(ce_clean, ce_sp, ce_zero, ce_mean),
+                     "delta_ce_ci": boot_delta_ce(sp, clean, cnt, boot, seed)}
+                out["featurizers"][f.name] = r
+                per_row[layer][f.name] = sp
+                log(f"  L{layer} {f.name:12s} nMSE={r['nmse']:.4f} L0={r['l0_units']:.1f} "
+                    f"dead={r['dead_frac']:.3f} dCE={r['delta_ce']:+.4f} "
+                    f"FLR(zero)={r['flr_zero']:.4f} FLR(mean)={r['flr_mean']:.4f}")
+                if f.kind == "raw":            # self-check on all rows: the identity changes nothing
+                    if (r["nmse"] != 0.0 or abs(r["delta_ce"]) > raw_tol
+                            or abs(r["flr_zero"] - 1) > raw_tol or abs(r["flr_mean"] - 1) > raw_tol):
+                        raise AssertionError(
+                            f"raw featurizer at L{layer}: nMSE {r['nmse']}, delta CE {r['delta_ce']}, "
+                            f"FLR(zero) {r['flr_zero']}, FLR(mean) {r['flr_mean']}; expected 0, 0, 1, 1 "
+                            f"within {raw_tol:g}. The splice hook is broken.")
+                f.free()
         res["layers"][str(layer)] = out
     return res, per_row
 

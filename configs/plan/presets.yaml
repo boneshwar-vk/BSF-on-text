@@ -20,6 +20,41 @@ cost:
   grassmannian_factor: 1.25      # measured on the pilot
 
 presets:
+  # ---- m: memory checks, one per distinct full-size shape of the plan. NOT experiments:
+  # 60 steps. Steps 1 to 30 are normal steps (nothing is dead yet: the peak before AuxK
+  # does anything); from step 31 every block counts as dead (--all-dead-from-step 31),
+  # which is the most AuxK can allocate. They log the peak GPU memory of both halves and
+  # the seconds per step (scripts/run_plan.py --group m --execute prints a table) and
+  # leave a checkpoint each until deleted. Not in the GPU-h totals; no evaluation reads
+  # them. --overwrite: a check always starts fresh. The two shapes of the matched pair
+  # (S=1, S=4) are checked at layer 35, the deepest layer they are trained at: with
+  # --trim-gemma it is the layer above which least of Gemma can be parked. The other
+  # shapes are trained at layer 30 only.
+  m_s1:
+    {group: m, check: true, gpu_h: 0.1, layers: "35", tokens: 1.0e+8, variant: vanilla, n_groups: 131072,
+     group_size: 1, l0: 32, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+  m_s2:
+    {group: m, check: true, gpu_h: 0.1, layers: "30", tokens: 1.0e+8, variant: vanilla, n_groups: 65536,
+     group_size: 2, l0: 16, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+  m_s4:
+    {group: m, check: true, gpu_h: 0.1, layers: "35", tokens: 1.0e+8, variant: vanilla, n_groups: 32768,
+     group_size: 4, l0: 8, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+  m_s8:
+    {group: m, check: true, gpu_h: 0.1, layers: "30", tokens: 1.0e+8, variant: vanilla, n_groups: 16384,
+     group_size: 8, l0: 4, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+  m_relu_s1:
+    {group: m, check: true, gpu_h: 0.1, layers: "30", tokens: 1.0e+8, variant: relu_topk, n_groups: 131072,
+     group_size: 1, l0: 32, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131072, active_coords: 32,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+  m_grass_s3:
+    {group: m, check: true, gpu_h: 0.1, layers: "30", tokens: 1.0e+8, variant: grassmannian, n_groups: 43690,
+     group_size: 3, l0: 11, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 131070, active_coords: 33,
+     extra: ["--layers-per-pass", "1", "--max-steps", "60", "--all-dead-from-step", "31", "--overwrite"]}
+
   # ---- a: does AuxK fix dead blocks, and which recipe (pilot size, 3 layers)
   a_noauxk:
     {group: a, layers: "23,30,35", tokens: 5.0e+7, variant: vanilla, n_groups: 8192, group_size: 4, l0: 8,
@@ -91,16 +126,30 @@ presets:
     {group: g, layers: "${EARLY_LAYER}", n_layers: 1, tokens: 5.0e+7, variant: vanilla, n_groups: 8192,
      group_size: 4, l0: 8, seed: 42, auxk: true, auxk_alpha: 0.03125, atoms: 32768, active_coords: 32, optional: true}
 
+  # ---- h: optional. The literal "block size 1" control of the earlier plan: the partner
+  # of the existing 200M-token BSF run (${OLD}), trained like it: 131,072 atoms, 32
+  # active, 200M tokens, no AuxK, the old sampled dead tracking. b_topk_s1 replaces it
+  # inside the new matched pair (100M tokens, AuxK, partner b_bsf_s4); see the README.
+  h_b1_control:
+    {group: h, layers: "23,30,35", tokens: 2.0e+8, variant: vanilla, n_groups: 131072, group_size: 1, l0: 32,
+     seed: 42, auxk: false, atoms: 131072, active_coords: 32, optional: true, extra: ["--layers-per-pass", "1"]}
+
 # ---- f: evaluations. Placeholders are environment variables:
 #   GS       Gemma Scope variants JSON ({"<layer>": <average_l0>}) of the earlier run
 #   OLD      manifest of the earlier 200M-token BSF run (bsf_variants.json)
 #   KLE_OUT  directory with records.json, resid_<variant>.npy, labels_rejudged.json
 #   KLE_RUN  directory with uncertainty_measures.pkl
+#   KLE_VARIANT  cached position of resid_<variant>.npy (default last): set it to what
+#            scripts/18_repro_check.py reports as matching the earlier analysis
 #   ID, OOD  labelled jsonl files of the in-distribution and transfer corpora
 #   EARLY_LAYER  layer of the optional group g (f_units_early)
 # gpu_h are rough estimates. Script 10 costs about 37 GPU-minutes per sparse featurizer of
 # 131,072 atoms and layer on 10M tokens (dense encode and decode), plus the Gemma forwards.
-# Scripts 10 to 12 hold Gemma and every listed dictionary on one card: plan for 80 GB.
+# Scripts 10 and 12 hold Gemma and every listed dictionary on one card unless
+# --max-loaded N (scripts/run_plan.py --max-loaded N) limits how many are loaded at a time.
+# scripts/17_check_inputs.py checks every path variable before anything is run.
+# f1 = the same evaluations at layer 30 only, for the first answer on one GPU (README,
+# "On one GPU"): they need only layer 30 of b_topk_s1 and b_bsf_s4.
 # f_toy_calibration needs no GPU. f_downstream* use --boot 20000 so that the Holm-adjusted
 # p-values can go below 0.05 (floor rows * 2 / (boot + 1): 0.028 for the 280 rows of
 # f_downstream, 0.007 for the 70 rows of f_downstream_L30).
@@ -156,15 +205,15 @@ evals:
   - name: f_downstream
     group: f
     gpu_h: 1.0
-    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant last --layers 23,30,35 --also-per-layer --boot 20000"
+    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant ${KLE_VARIANT:-last} --layers 23,30,35 --also-per-layer --boot 20000"
   - name: f_downstream_L30
     group: f
     gpu_h: 0.4
-    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant last --layers 30 --boot 20000 --out results/downstream_L30"
+    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant ${KLE_VARIANT:-last} --layers 30 --boot 20000 --out results/downstream_L30"
   - name: f_repro
     group: f
-    gpu_h: 0.5
-    cmd: "python scripts/13_downstream_kle.py --featurizer gscope:gemmascope:variants=${GS} --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --layers 23-35 --tag repro"
+    gpu_h: 1.0
+    cmd: "python scripts/18_repro_check.py --gs ${GS} --kle-out ${KLE_OUT} --kle-run ${KLE_RUN}"
   - name: f_probe
     group: f
     gpu_h: 0.5
@@ -173,3 +222,30 @@ evals:
     group: f
     gpu_h: 0.3
     cmd: "python scripts/14_transfer_probe.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer relu:bsf:results/manifests/b_relu_s1.json --id-data ${ID} --ood-data ${OOD} --layers 30 --n-inputs 100,400 --seeds 0,1,2,3,4 --out results/probe_L30"
+  # ---- f1: the first answer, layer 30 only (no ReLU run, no sweep runs)
+  - name: f1_health_splice
+    group: f1
+    gpu_h: 2.7
+    cmd: "python scripts/10_eval_featurizers.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --layers 30 --health-tokens 1e7 --splice-tokens 2e5 --out results/first_L30/eval"
+  - name: f1_block_rank
+    group: f1
+    gpu_h: 0.5
+    cmd: "python scripts/11_block_rank.py --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --featurizer bsf_v1:bsf:${OLD} --layers 30 --tokens 1e6 --control-from topk --out results/first_L30/block_rank"
+  - name: f1_units
+    group: f1
+    gpu_h: 0.4
+    cmd: "python scripts/12_units.py --part both --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --layers 30 --tokens 2e6 --out results/first_L30/units"
+  - name: f1_downstream
+    group: f1
+    gpu_h: 0.3
+    cmd: "python scripts/13_downstream_kle.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --kle-out ${KLE_OUT} --kle-run ${KLE_RUN} --labels ${KLE_OUT}/labels_rejudged.json --variant ${KLE_VARIANT:-last} --layers 30 --boot 20000 --out results/first_L30/downstream"
+  - name: f1_probe
+    group: f1
+    gpu_h: 0.2
+    cmd: "python scripts/14_transfer_probe.py --featurizer raw:raw --featurizer gscope:gemmascope:variants=${GS} --featurizer bsf_v1:bsf:${OLD} --featurizer topk:bsf:results/manifests/b_topk_s1.json --featurizer bsf4:bsf:results/manifests/b_bsf_s4.json --id-data ${ID} --ood-data ${OOD} --layers 30 --n-inputs 100,400 --seeds 0,1,2,3,4 --out results/first_L30/probe"
+  # ---- h: optional, reads the literal block-size-1 control next to the earlier BSF run
+  - name: h_health_control
+    group: h
+    gpu_h: 3.0
+    optional: true
+    cmd: "python scripts/10_eval_featurizers.py --featurizer bsf_v1:bsf:${OLD} --featurizer b1:bsf:results/manifests/h_b1_control.json --layers 23,30,35 --health-tokens 1e7 --splice-tokens 2e5 --out results/eval_b1_control"

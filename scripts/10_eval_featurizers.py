@@ -16,6 +16,12 @@ Writes to --out (default results/eval):
     featurizer_eval.csv     one row per (layer, featurizer)
     splice_rows_L<l>.npz    per-row CE sums and counts (clean, zero, mean, each featurizer)
     nmse_vs_delta_ce.png, dead_vs_tokens.png
+--max-loaded N (or eval.max_loaded) keeps at most N dictionaries on the GPU at a time.
+The call still reads one set of held-out rows and writes one set of files, with the same
+numbers as loading everything at once. Do not split a comparison over several calls with
+--skip-rows auto instead: the skip depends on the runs listed, so they would read
+different text.
+
 Self-check, on the first batch at every layer and BEFORE the long passes: splicing the
 residual back unchanged must leave the loss where it was (--raw-tol, default 1e-6). A
 listed `raw` featurizer is checked again on all rows: nMSE 0, delta CE 0, both FLR 1.
@@ -48,6 +54,10 @@ p.add_argument("--raw-tol", type=float, default=1e-6,
                help="tolerance (nats per token) of the Raw self-check: splicing the residual "
                     "back unchanged must not move the loss. Two bf16 GPU forwards may not be "
                     "bit-identical, hence not 0")
+p.add_argument("--max-loaded", type=int, default=None,
+               help="at most this many featurizers on the GPU at a time (default: "
+                    "eval.max_loaded; unset = all at once). Same rows, same numbers, same "
+                    "files; one more pass of Gemma forwards per group")
 p.add_argument("--out", default="results/eval")
 p.add_argument("--device", default=None, help="featurizer device (default: bsf.device)")
 a = p.parse_args()
@@ -85,16 +95,18 @@ rows = heldout_rows(g.tok, t, n_health, skip_rows, ctx)
 n_splice_rows = min(len(rows), max(1, math.ceil(n_splice / (ctx - 1))))
 
 
-def load_feats(layer):
-    return [load_featurizer(s, layer, dev, need_decoder=True, verify=cfg.bsf.verify_sha256, cfg=cfg)
-            for s in specs]
-
-
-res, per_row = run_eval(g, rows, n_splice_rows, layers, load_feats, batch_rows, boot=a.boot,
-                        seed=cfg.seed, raw_tol=a.raw_tol)
+max_loaded = a.max_loaded if a.max_loaded is not None else getattr(ev, "max_loaded", None)
+loaders = [lambda layer, s=s: load_featurizer(s, layer, dev, need_decoder=True,
+                                              verify=cfg.bsf.verify_sha256, cfg=cfg) for s in specs]
+if max_loaded:
+    print(f"at most {max_loaded} featurizer(s) loaded at a time: "
+          f"{-(-len(specs) // max(1, int(max_loaded)))} pass(es) over the text per layer")
+res, per_row = run_eval(g, rows, n_splice_rows, layers, loaders, batch_rows, boot=a.boot,
+                        seed=cfg.seed, raw_tol=a.raw_tol, max_loaded=max_loaded)
 res["config"] = {"featurizers": {s.name: {"kind": s.kind, "opts": {k: public_path(v) if k in (
                      "variants", "dir") else v for k, v in s.opts.items()},
                      "arg": public_path(s.arg) if s.arg else None} for s in specs},
+                 "max_loaded": max_loaded,
                  "layers": layers, "model": cfg.model.name, "dataset": t.dataset,
                  "dataset_config": getattr(t, "dataset_config", None), "seed": cfg.seed}
 res["tokens"] = {"health": n_health, "splice": n_splice, **skip, "ctx": ctx,

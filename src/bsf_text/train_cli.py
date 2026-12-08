@@ -54,9 +54,32 @@ def build_parser() -> argparse.ArgumentParser:
                    help="aux weight (default 1 / (l0 * group_size) = 1 / active coordinates; "
                         "the BSF paper's 1/l in blocks is --auxk-alpha <1/l0>)")
     p.add_argument("--auxk-select", default=None, choices=["dead", "runner_up"])
+    p.add_argument("--auxk-batch-frac", type=float, default=None,
+                   help="in (0, 1], default 1: compute the aux term on the first ceil(F * batch) "
+                        "rows only (same formula, unbiased, noisier). Lowers AuxK memory, down "
+                        "to a floor that does not depend on F; the main loss keeps the whole batch")
     p.add_argument("--dead-track", default=None, choices=["sampled", "exact"],
                    help="exact: fired blocks recorded on every step (forced by --auxk)")
-    p.add_argument("--dead-window-tokens", type=float, default=None)
+    p.add_argument("--dead-window-tokens", type=float, default=None,
+                   help="a block is dead if it has not fired in this many tokens. -1: every "
+                        "block counts as dead on every step (memory test only: the upper "
+                        "bound of what AuxK can allocate); 0: the blocks that did not fire "
+                        "on the previous step")
+    p.add_argument("--all-dead-from-step", type=int, default=None,
+                   help="memory check only: from this step on every block counts as dead; "
+                        "before it the normal window applies. One run then logs the peak "
+                        "without and with AuxK at work (the group m presets use 31)")
+    p.add_argument("--train-device", default=None,
+                   help="device of the dictionaries, e.g. cuda:1 (default: bsf.train.device). "
+                        "Gemma stays on cuda:0. No number changes")
+    p.add_argument("--trim-gemma", action="store_true",
+                   help="while a group trains, keep Gemma's layers above the deepest trained "
+                        "layer (and the final norm) on the CPU. They are never run: no number "
+                        "changes. Frees about 0.37 GiB per layer")
+    p.add_argument("--min-free-gb", default=None,
+                   help="auto | NUMBER in GiB (default: bsf.train.min_free_gb). auto: estimate "
+                        "the need from the run's shape, refuse only if Gemma and the parameters "
+                        "cannot fit, warn otherwise. A number: refuse below it, as before")
     p.add_argument("--eval-every", type=int, default=None, help="held-out nMSE every N steps")
     return p
 
@@ -119,7 +142,18 @@ def apply_overrides(cfg, a):
         ax = t.auxk = SimpleNamespace(enabled=False, k=None, alpha=None, select="dead")
     if a.auxk:
         ax.enabled = True
-    for attr, val in (("k", a.auxk_k), ("alpha", a.auxk_alpha), ("select", a.auxk_select)):
+    if getattr(a, "min_free_gb", None) is not None:
+        t.min_free_gb = a.min_free_gb
+    if getattr(a, "train_device", None) is not None:
+        t.device = str(a.train_device)
+    if getattr(a, "trim_gemma", False):
+        t.trim_gemma = True
+    if getattr(a, "all_dead_from_step", None) is not None:
+        if int(a.all_dead_from_step) < 1:
+            raise ValueError("--all-dead-from-step must be at least 1")
+        t.all_dead_from_step = int(a.all_dead_from_step)
+    for attr, val in (("k", a.auxk_k), ("alpha", a.auxk_alpha), ("select", a.auxk_select),
+                      ("batch_frac", getattr(a, "auxk_batch_frac", None))):
         if val is not None:
             setattr(ax, attr, val)
 
